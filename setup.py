@@ -2,6 +2,8 @@
 """Install the pinned CocoIndex CLI and prepare selected Git checkouts."""
 
 import argparse
+from contextlib import contextmanager
+import fcntl
 import importlib.metadata
 import json
 import os
@@ -22,6 +24,38 @@ MODEL_FILES = (
     "modules.json", "sentence_bert_config.json", "special_tokens_map.json",
     "tokenizer.json", "tokenizer_config.json", "vocab.txt", "1_Pooling/config.json",
 )
+
+
+@contextmanager
+def setup_lock(directory, workspace):
+    lock_path = directory / ".setup.lock"
+    descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            try:
+                existing = json.loads(os.read(descriptor, 4096).decode())
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                existing = {}
+            raise ValueError(
+                f"Index setup is already running for "
+                f"{existing.get('workspace', 'another checkout')}."
+            ) from error
+        os.ftruncate(descriptor, 0)
+        os.write(descriptor, json.dumps({
+            "pid": os.getpid(),
+            "workspace": str(workspace),
+        }).encode())
+        os.fsync(descriptor)
+        try:
+            yield
+        finally:
+            os.ftruncate(descriptor, 0)
+            os.fsync(descriptor)
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+    finally:
+        os.close(descriptor)
 
 
 def write_json(path, value):
@@ -148,22 +182,36 @@ def main():
     if sys.version_info < (3, 11) or os.name != "posix":
         raise ValueError("This proof of concept requires Python 3.11+ on macOS or Linux.")
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    config = directory / "config.json"
-    if args.ccc is None and config.is_file():
-        python = Path(json.loads(config.read_text())["python"])
-    else:
-        python = installed_python(directory, args.ccc)
-    command = [python, "-I", Path(__file__).resolve(), "--configure"]
+    workspace = None
     if args.workspace:
-        command.extend(("--workspace", args.workspace.resolve(strict=True)))
-    keys = (
-        "HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "COPILOT_INDEXING_HOME", "HF_HOME",
-        "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
-        "https_proxy", "http_proxy", "no_proxy", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE",
-    )
-    env = {key: os.environ[key] for key in keys if key in os.environ}
-    env["HF_HUB_DISABLE_TELEMETRY"] = "1"
-    subprocess.run(command, env=env, check=True)
+        workspace = args.workspace.resolve(strict=True)
+        root = engine.workspace_root(workspace)
+        if root != workspace:
+            raise ValueError(f"Pass the checkout root to --workspace: {root}")
+
+    def run_setup():
+        config = directory / "config.json"
+        if args.ccc is None and config.is_file():
+            python = Path(json.loads(config.read_text())["python"])
+        else:
+            python = installed_python(directory, args.ccc)
+        command = [python, "-I", Path(__file__).resolve(), "--configure"]
+        if workspace:
+            command.extend(("--workspace", workspace))
+        keys = (
+            "HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "COPILOT_INDEXING_HOME", "HF_HOME",
+            "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
+            "https_proxy", "http_proxy", "no_proxy", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE",
+        )
+        env = {key: os.environ[key] for key in keys if key in os.environ}
+        env["HF_HUB_DISABLE_TELEMETRY"] = "1"
+        subprocess.run(command, env=env, check=True)
+
+    if workspace:
+        with setup_lock(directory, workspace):
+            run_setup()
+    else:
+        run_setup()
 
 
 if __name__ == "__main__":
