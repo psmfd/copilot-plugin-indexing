@@ -1,2 +1,4 @@
 __pycache__/
 .cocoindex_code/
+node_modules/
+*.vsix

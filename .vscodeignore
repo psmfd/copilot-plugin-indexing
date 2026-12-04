@@ -1,0 +1,10 @@
+.git/**
+.cocoindex_code/**
+adrs/**
+tests/**
+.gitignore
+.vscodeignore
+README.md
+node_modules/**
+**/__pycache__/**
+**/*.pyc

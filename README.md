@@ -84,6 +84,32 @@ If you use `COPILOT_INDEXING_HOME`, make sure VS Code and this task use the same
 absolute value. This task does not install the plugin in VS Code or refresh the
 index automatically.
 
+## Automatic setup prompts
+
+The Copilot CLI extension checks the current checkout when a session starts.
+If no complete index is present, it offers to create one, wait until later, or
+stop asking for that checkout. This requires a Copilot host that exposes UI
+elicitation; hosts without that capability report the missing index and skip
+the prompt. The check is local and does not download files or modify the
+checkout. Setup runs only after **Create index** is selected.
+
+For a true VS Code workspace-open prompt, package and install the companion
+extension separately from the Copilot plugin:
+
+```sh
+npm install --global @vscode/vsce
+npm run package
+code --install-extension copilot-indexing-0.1.0.vsix
+```
+
+Alternatively, install the generated VSIX from VS Code's Extensions view.
+The extension checks trusted workspaces after startup, when workspace folders
+change, and when workspace trust is granted. In a multi-root workspace it asks
+which checkout to prepare. Use **Copilot Indexing: Set Up or Refresh** from the
+Command Palette to run setup manually. The extension requires VS Code 1.100 or
+newer; setup still requires Python 3.11+ and may download dependencies and
+model files after explicit consent.
+
 ## Load the plugin
 
 - **Copilot CLI 1.0.114** — launch in the prepared checkout with
