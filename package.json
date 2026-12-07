@@ -1,0 +1,42 @@
+{
+  "name": "copilot-indexing",
+  "displayName": "Copilot Indexing",
+  "description": "Local semantic code search setup prompts for Copilot",
+  "version": "0.1.0",
+  "publisher": "psmfd",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/psmfd/copilot-plugin-indexing.git"
+  },
+  "engines": {
+    "vscode": "^1.100.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./extension.js",
+  "scripts": {
+    "test": "node --test tests/*.test.cjs",
+    "package": "vsce package"
+  },
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "extensionKind": [
+    "workspace"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Index setup is available only after the workspace is trusted."
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "copilot-indexing.setup",
+        "title": "Copilot Indexing: Set Up or Refresh"
+      }
+    ]
+  }
+}

@@ -1,11 +1,14 @@
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { joinSession } from "@github/copilot-sdk/extension";
+import indexState from "./index-state.cjs";
 
 const engine = fileURLToPath(new URL("./engine.py", import.meta.url));
+const extensionDirectory = dirname(fileURLToPath(import.meta.url));
+const pluginRoot = resolve(extensionDirectory, "../..");
 
 async function search(request) {
   const directory = process.env.COPILOT_INDEXING_HOME || join(homedir(), ".config", "copilot-indexing");
@@ -41,7 +44,35 @@ async function search(request) {
   });
 }
 
-await joinSession({
+async function offerIndexSetup(session) {
+  const root = indexState.resolveGitRoot(process.cwd());
+  if (!root) {
+    return;
+  }
+  const status = indexState.indexStatus(root);
+  if (status.status === "invalid") {
+    console.error(`Copilot indexing cannot use ${root}: ${status.reason}`);
+    return;
+  }
+  if (!indexState.shouldOfferSetup(root, status.status, indexState.promptDisabled(root))) {
+    return;
+  }
+  if (session.capabilities?.ui?.elicitation !== true) {
+    console.error(
+      `No local code index is ready for ${root}, and this Copilot host does not support setup prompts.`,
+    );
+    return;
+  }
+
+  const choice = await session.ui.select(
+    `No local code index is ready for ${root}. Creating one may download dependencies and model files and update .gitignore.`,
+    ["Create index", "Later", "Don't ask for this checkout"],
+  );
+  await indexState.handleChoice(root, choice, () =>
+    indexState.runSetup(root, pluginRoot, (output) => process.stderr.write(output)));
+}
+
+const session = await joinSession({
   tools: [{
     name: "search_codebase",
     description: "Find relevant code or documentation by meaning in the current checkout's local CocoIndex index.",
@@ -68,3 +99,9 @@ await joinSession({
     },
   }],
 });
+
+try {
+  await offerIndexSetup(session);
+} catch (error) {
+  console.error(`Copilot indexing startup check failed: ${error.message}`);
+}

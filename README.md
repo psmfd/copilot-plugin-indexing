@@ -45,6 +45,33 @@ databases separate from existing Pi indexes. Run the same command again for an
 incremental refresh. Both clients use the same index for the same checkout on
 the same host. Automatic refresh is outside this prototype.
 
+Setup serializes workspace and configuration-only runs using a lock in the
+indexing state directory. A setup interrupted before it starts work, or after
+it records completion, is recovered automatically. If it stops during work,
+setup and onboarding report that recovery is required: the lock alone cannot
+prove that a subprocess or the CocoIndex daemon has stopped writing. Automatic
+recovery after a reboot is not currently supported.
+
+To recover an interrupted setup, use the same `COPILOT_INDEXING_HOME` as the
+affected setup and a Python 3.11+ interpreter. From the plugin checkout:
+
+1. Run `python3.13 ./setup.py --recovery-status` and retain the displayed token.
+2. Verify that no setup subprocess or daemon indexing work remains. A stopped
+   launcher or an idle status snapshot alone does not establish this. Stop
+   using older copies of the setup script that do not honor this protocol.
+3. Run `python3.13 ./setup.py --recover <token>` with that exact token. If the
+   journal changed or setup is running, recovery fails; inspect it again.
+
+Do not delete `.setup.pending` directly. The token binds recovery to the
+inspected journal, but it does not prove that workers stopped. The next setup
+may need to repair partially written state; an existing index marker does not
+establish that an interrupted refresh completed.
+
+Existing project settings are checked before shared setup work starts. If no
+configured interpreter with PyYAML is available for that check, first run
+configuration-only setup (for example, `python3.13 ./setup.py`), then retry
+workspace setup.
+
 ### Set up or refresh from VS Code
 
 To run setup from VS Code without adding a task to each checkout, open the
@@ -83,6 +110,35 @@ The first run may download dependencies and model files and may create
 If you use `COPILOT_INDEXING_HOME`, make sure VS Code and this task use the same
 absolute value. This task does not install the plugin in VS Code or refresh the
 index automatically.
+
+## Automatic setup prompts
+
+The Copilot CLI extension checks the current checkout when a session starts.
+If no complete index is present, it offers to create one, wait until later, or
+stop asking for that checkout. This requires a Copilot host that exposes UI
+elicitation; hosts without that capability report the missing index and skip
+the prompt. The check is local and does not download files or modify the
+checkout. Setup runs only after **Create index** is selected.
+
+For a true VS Code workspace-open prompt, package and install the companion
+extension separately from the Copilot plugin. Run these commands from the
+plugin repository root, which contains `package.json`:
+
+```sh
+npm install --global @vscode/vsce
+npm run package -- --out copilot-indexing.vsix
+code --install-extension copilot-indexing.vsix
+```
+
+Alternatively, install the generated VSIX from VS Code's Extensions view.
+The extension checks trusted workspaces after startup, when workspace folders
+change, and when workspace trust is granted. In a multi-root workspace it asks
+which checkout to prepare. Use **Copilot Indexing: Set Up or Refresh** from the
+Command Palette to run setup manually. The extension requires VS Code 1.100 or
+newer; setup still requires Python 3.11+ and may download dependencies and
+model files after explicit consent.
+The confirmation identifies the full Git checkout root, which can be wider
+than the folder opened in VS Code.
 
 ## Load the plugin
 
