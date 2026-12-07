@@ -1,5 +1,5 @@
 const { createHash, randomBytes } = require("node:crypto");
-const { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } = require("node:fs");
+const { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require("node:fs");
 const { homedir } = require("node:os");
 const path = require("node:path");
 const { execFileSync, spawn } = require("node:child_process");
@@ -38,6 +38,13 @@ function workspaceKey(root) {
   return createHash("sha256").update(Buffer.from(root, "utf8")).digest("hex");
 }
 
+function validRecordedPython(python) {
+  return typeof python === "string"
+    && path.isAbsolute(python)
+    && path.basename(python) === "python"
+    && Boolean(statSync(python, { throwIfNoEntry: false })?.isFile());
+}
+
 function setupStatus(directory, env) {
   const lockPath = path.join(directory, ".setup.lock");
   if (!existsSync(lockPath) && !existsSync(path.join(directory, ".setup.pending"))) {
@@ -45,16 +52,24 @@ function setupStatus(directory, env) {
   }
   try {
     const safeEnv = setupEnvironment(env);
-    const python = findPython(safeEnv);
+    let recordedPython;
+    try {
+      recordedPython = JSON.parse(readFileSync(path.join(directory, "config.json"), "utf8"))?.python;
+    } catch (error) {
+      if (error.code !== "ENOENT" && !(error instanceof SyntaxError)) {
+        throw error;
+      }
+    }
+    const python = validRecordedPython(recordedPython) ? recordedPython : findPython(env);
     const output = execFileSync(python, [
       "-I", path.resolve(__dirname, "../../setup.py"), "--lock-status",
-    ], { env: safeEnv, encoding: "utf8", timeout: 10_000 }).trim();
+    ], { env: safeEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 10_000 }).trim();
     if (!["idle", "busy", "interrupted", "recovered"].includes(output)) {
       throw new Error(`unexpected lock status: ${output}`);
     }
     return output;
   } catch (error) {
-    throw new Error(`Cannot check indexing setup lock: ${error.message}`);
+    throw new Error(`Cannot check indexing setup lock: ${error.stderr?.toString().trim() || error.message}`);
   }
 }
 
@@ -98,10 +113,7 @@ function indexStatus(root, env = process.env) {
     const modelPath = globalSettings.embedding?.model;
     if (
       marker.root !== canonicalRoot
-      || typeof config.python !== "string"
-      || !path.isAbsolute(config.python)
-      || path.basename(config.python) !== "python"
-      || !existsSync(config.python)
+      || !validRecordedPython(config.python)
       || typeof modelPath !== "string"
       || !path.isAbsolute(modelPath)
       || !existsSync(path.join(modelPath, "model.safetensors"))
@@ -181,16 +193,22 @@ async function handleChoice(root, choice, setup, env = process.env) {
   return "later";
 }
 
-function setupEnvironment(env) {
-  const safePath = (env.PATH || "/usr/bin:/bin").split(path.delimiter)
+function sanitizedPath(env) {
+  return (env.PATH ?? "/usr/bin:/bin").split(path.delimiter)
     .filter((entry) => entry && path.isAbsolute(entry)).join(path.delimiter);
-  if (!safePath) {
-    throw new Error("PATH has no absolute directories for Python discovery.");
-  }
-  return { ...env, PATH: safePath };
+}
+
+function setupEnvironment(env) {
+  // An empty PATH would search the current directory; use a non-directory instead.
+  return { ...env, PATH: sanitizedPath(env) || "/dev/null" };
 }
 
 function findPython(env = process.env) {
+  const safePath = sanitizedPath(env);
+  if (!safePath) {
+    throw new Error("PATH has no absolute directories for Python discovery.");
+  }
+  env = { ...env, PATH: safePath };
   const candidates = [
     "python3.13",
     "python3.12",
@@ -232,7 +250,7 @@ function shouldOfferSetup(root, status, disabled) {
 function runSetup(root, pluginRoot, onOutput = () => {}, env = process.env) {
   return Promise.resolve().then(() => {
     const safeEnv = setupEnvironment(env);
-    const python = findPython(safeEnv);
+    const python = findPython(env);
     return new Promise((resolve, reject) => {
       const child = spawn(
         python,
@@ -261,6 +279,7 @@ function runSetup(root, pluginRoot, onOutput = () => {}, env = process.env) {
 
 module.exports = {
   disablePrompt,
+  findPython,
   handleChoice,
   indexStatus,
   promptDisabled,

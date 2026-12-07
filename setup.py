@@ -4,6 +4,7 @@
 import argparse
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import importlib.metadata
 import json
 import os
@@ -12,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 import venv
 
 sys.dont_write_bytecode = True
@@ -44,7 +46,7 @@ def setup_lock(directory, workspace):
             ) from error
         if recover_journal(directory) == "interrupted":
             raise ValueError(recovery_message(directory))
-        journal = {"version": 1, "phase": "created",
+        journal = {"version": 1, "run_id": uuid.uuid4().hex, "phase": "created",
                    "workspace": str(workspace) if workspace else None}
         write_journal(directory, journal)
         os.ftruncate(descriptor, 0)
@@ -131,6 +133,33 @@ def lock_status(directory):
         except BlockingIOError:
             return "busy"
         return recover_journal(directory)
+    finally:
+        os.close(descriptor)
+
+
+def manual_recovery(directory, expected=None):
+    descriptor = os.open(directory / ".setup.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError("Index setup or recovery is running; recovery is not available.") from error
+        journal_path = directory / ".setup.pending"
+        try:
+            content = journal_path.read_bytes()
+        except FileNotFoundError as error:
+            raise ValueError("There is no interrupted setup journal to recover.") from error
+        token = hashlib.sha256(content).hexdigest()
+        if expected is None:
+            try:
+                journal = json.loads(content)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                journal = None
+            return {"path": str(journal_path), "token": token, "journal": journal}
+        if expected != token:
+            raise ValueError("The setup journal has changed. Inspect it again before recovery.")
+        remove_journal(directory)
+        return None
     finally:
         os.close(descriptor)
 
@@ -240,6 +269,40 @@ def configure(directory, workspace, lock_fd):
     print(f"Index ready for {root}")
 
 
+def preflight_project(directory, workspace, existing_ccc):
+    project_dir = workspace / ".cocoindex_code"
+    settings = project_dir / "settings.yml"
+    if not (project_dir.is_symlink() or settings.is_symlink() or settings.exists()):
+        return
+    python = Path(sys.executable)
+    config = directory / "config.json"
+    if existing_ccc:
+        ccc = existing_ccc.expanduser().resolve(strict=True)
+        if ccc.name != "ccc" or not (ccc.parent.parent / "pyvenv.cfg").is_file():
+            raise ValueError("--ccc must point to ccc in an isolated Python environment.")
+        python = ccc.with_name("python")
+    elif config.is_file():
+        existing_config = json.loads(config.read_text())
+        if not isinstance(existing_config, dict):
+            raise ValueError("Invalid indexing configuration.")
+        recorded = existing_config.get("python")
+        if isinstance(recorded, str):
+            candidate = Path(recorded)
+            if candidate.is_absolute() and candidate.name == "python" and candidate.is_file():
+                python = candidate
+    keys = ("HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE")
+    env = {key: os.environ[key] for key in keys if key in os.environ}
+    safe_path = os.pathsep.join(
+        entry for entry in env.get("PATH", "/usr/bin:/bin").split(os.pathsep)
+        if entry and os.path.isabs(entry)
+    )
+    env["PATH"] = safe_path or "/dev/null"
+    subprocess.run(
+        [python, "-I", Path(__file__).resolve(), "--check-project", workspace],
+        env=env, check=True,
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", type=Path, help="Git checkout root to initialize or refresh")
@@ -249,16 +312,47 @@ def main():
     parser.add_argument("--lock-fd", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--lock-status", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--check-ready", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--check-project", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--recovery-status", action="store_true",
+                        help="inspect the interrupted setup journal")
+    parser.add_argument("--recover", metavar="TOKEN",
+                        help="clear the inspected journal after verifying all writers stopped")
     args = parser.parse_args()
     if args.check_toolchain:
         engine.check_toolchain()
         return
+    if args.check_project:
+        try:
+            import yaml  # noqa: F401
+        except ModuleNotFoundError as error:
+            if error.name != "yaml":
+                raise
+            raise ValueError(
+                "Project settings need a Python interpreter with PyYAML. "
+                "Run configuration-only setup without --workspace, then retry."
+            ) from error
+        engine.check_project_settings(args.check_project)
+        return
 
     directory = engine.state_dir()
+    if args.recovery_status or args.recover is not None:
+        if args.recovery_status and args.recover is not None:
+            raise ValueError("Choose either --recovery-status or --recover.")
+        if args.workspace or args.ccc:
+            raise ValueError("Recovery cannot be combined with setup options.")
+        if not directory.is_dir():
+            raise ValueError("There is no indexing state directory to recover.")
+        result = manual_recovery(directory, args.recover)
+        if result is not None:
+            print(json.dumps(result))
+        else:
+            print("Interrupted setup journal cleared. Check and repair any partial state.")
+        return
     if args.lock_status:
         print(lock_status(directory))
         return
     if args.check_ready:
+        engine.runtime_env(directory)
         engine.check_toolchain()
         settings = json.loads((directory / "engine" / "global_settings.yml").read_text())
         if settings != engine.model_settings(directory / "models" / engine.REVISION):
@@ -278,13 +372,15 @@ def main():
 
     if sys.version_info < (3, 11) or os.name != "posix":
         raise ValueError("This proof of concept requires Python 3.11+ on macOS or Linux.")
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     workspace = None
     if args.workspace:
         workspace = args.workspace.resolve(strict=True)
         root = engine.workspace_root(workspace)
         if root != workspace:
             raise ValueError(f"Pass the checkout root to --workspace: {root}")
+        engine.runtime_env(directory)
+        preflight_project(directory, workspace, args.ccc)
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     def run_setup(lock_fd):
         config = directory / "config.json"

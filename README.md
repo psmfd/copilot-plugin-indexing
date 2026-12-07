@@ -52,11 +52,25 @@ setup and onboarding report that recovery is required: the lock alone cannot
 prove that a subprocess or the CocoIndex daemon has stopped writing. Automatic
 recovery after a reboot is not currently supported.
 
-Before removing the `.setup.pending` file named in the error, verify that no
-setup subprocess or daemon indexing work remains. Do not remove it merely
-because the original setup process has exited. The next setup may need to
-repair partially written state; an existing index marker does not establish
-that an interrupted refresh completed.
+To recover an interrupted setup, use the same `COPILOT_INDEXING_HOME` as the
+affected setup and a Python 3.11+ interpreter. From the plugin checkout:
+
+1. Run `python3.13 ./setup.py --recovery-status` and retain the displayed token.
+2. Verify that no setup subprocess or daemon indexing work remains. A stopped
+   launcher or an idle status snapshot alone does not establish this. Stop
+   using older copies of the setup script that do not honor this protocol.
+3. Run `python3.13 ./setup.py --recover <token>` with that exact token. If the
+   journal changed or setup is running, recovery fails; inspect it again.
+
+Do not delete `.setup.pending` directly. The token binds recovery to the
+inspected journal, but it does not prove that workers stopped. The next setup
+may need to repair partially written state; an existing index marker does not
+establish that an interrupted refresh completed.
+
+Existing project settings are checked before shared setup work starts. If no
+configured interpreter with PyYAML is available for that check, first run
+configuration-only setup (for example, `python3.13 ./setup.py`), then retry
+workspace setup.
 
 ### Set up or refresh from VS Code
 

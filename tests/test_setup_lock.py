@@ -1,9 +1,11 @@
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -72,6 +74,156 @@ class SetupLockTests(unittest.TestCase):
                     SETUP.write_journal(directory, journal)
                     raise RuntimeError("simulated failure")
             self.assertEqual(SETUP.lock_status(directory), "interrupted")
+
+    def test_manual_recovery_requires_matching_journal_and_exclusive_lock(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            workspace = directory / "checkout"
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                with SETUP.setup_lock(directory, workspace) as (_, journal):
+                    journal["phase"] = "active"
+                    SETUP.write_journal(directory, journal)
+                    raise RuntimeError("interrupted")
+            first = SETUP.manual_recovery(directory)
+            with self.assertRaisesRegex(ValueError, "changed"):
+                SETUP.manual_recovery(directory, "wrong-token")
+            self.assertTrue((directory / ".setup.pending").exists())
+            SETUP.manual_recovery(directory, first["token"])
+
+            with SETUP.setup_lock(directory, workspace) as (_, journal):
+                journal["phase"] = "active"
+                SETUP.write_journal(directory, journal)
+                with self.assertRaisesRegex(ValueError, "running"):
+                    SETUP.manual_recovery(directory, first["token"])
+                with self.assertRaisesRegex(ValueError, "running"):
+                    SETUP.manual_recovery(directory)
+
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                with SETUP.setup_lock(directory, workspace) as (_, journal):
+                    journal["phase"] = "active"
+                    SETUP.write_journal(directory, journal)
+                    raise RuntimeError("interrupted")
+            second = SETUP.manual_recovery(directory)
+            self.assertNotEqual(first["token"], second["token"])
+            with self.assertRaisesRegex(ValueError, "changed"):
+                SETUP.manual_recovery(directory, first["token"])
+            self.assertEqual(SETUP.lock_status(directory), "interrupted")
+            SETUP.manual_recovery(directory, second["token"])
+            self.assertEqual(SETUP.lock_status(directory), "idle")
+
+    def test_manual_recovery_accepts_legacy_and_malformed_journals(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            journal_path = directory / ".setup.pending"
+            for content in (
+                b'{"version": 1, "phase": "active", "workspace": null}',
+                b'{"version": 1',
+            ):
+                journal_path.write_bytes(content)
+                inspected = SETUP.manual_recovery(directory)
+                self.assertEqual(inspected["path"], str(journal_path))
+                SETUP.manual_recovery(directory, inspected["token"])
+                self.assertFalse(journal_path.exists())
+            with self.assertRaisesRegex(ValueError, "no interrupted"):
+                SETUP.manual_recovery(directory)
+
+    def test_manual_recovery_cli_inspects_then_clears_the_same_record(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            journal_path = directory / ".setup.pending"
+            journal_path.write_text('{"version": 1, "phase": "active", "workspace": null}')
+            env = {**os.environ, "COPILOT_INDEXING_HOME": str(directory)}
+            command = [sys.executable, "-I", str(ROOT / "setup.py")]
+            inspected = subprocess.run(
+                [*command, "--recovery-status"], env=env, check=True,
+                capture_output=True, text=True,
+            )
+            token = json.loads(inspected.stdout)["token"]
+            rejected = subprocess.run(
+                [*command, "--recover", ""], env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertTrue(journal_path.exists())
+            subprocess.run([*command, "--recover", token], env=env, check=True,
+                           capture_output=True, text=True)
+            self.assertFalse(journal_path.exists())
+
+    def test_invalid_existing_settings_are_rejected_before_shared_writes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            directory = base / "state"
+            workspace = base / "checkout"
+            (workspace / ".git").mkdir(parents=True)
+            project = workspace / ".cocoindex_code"
+            project.mkdir()
+            (project / "settings.yml").write_text("chunkers: [unsafe]\n")
+            yaml = types.SimpleNamespace(safe_load=lambda _data: {"chunkers": ["unsafe"]},
+                                         YAMLError=ValueError)
+
+            def run_preflight(command, **_kwargs):
+                self.assertIn("--check-project", command)
+                with patch.dict(sys.modules, {"yaml": yaml}):
+                    SETUP.engine.check_project_settings(workspace)
+
+            with (
+                patch.object(sys, "argv", ["setup.py", "--workspace", str(workspace)]),
+                patch.object(SETUP.engine, "state_dir", return_value=directory),
+                patch.object(SETUP.subprocess, "run", side_effect=run_preflight),
+                self.assertRaisesRegex(ValueError, "repository-defined"),
+            ):
+                SETUP.main()
+            self.assertFalse(directory.exists())
+
+    def test_preflight_uses_recorded_python_or_reports_missing_yaml(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            directory = base / "state"
+            workspace = base / "checkout"
+            project = workspace / ".cocoindex_code"
+            project.mkdir(parents=True)
+            (project / "settings.yml").write_text("{}\n")
+            python = directory / "bin" / "python"
+            python.parent.mkdir(parents=True)
+            python.touch()
+            (directory / "config.json").write_text(json.dumps({"python": str(python)}))
+            with (
+                patch.object(SETUP.subprocess, "run") as run,
+                patch.dict(os.environ, {"PATH": "relative:/usr/bin", "PYTHONPATH": "unsafe"}),
+            ):
+                SETUP.preflight_project(directory, workspace, None)
+            self.assertEqual(run.call_args.args[0][0], python)
+            self.assertIn("--check-project", run.call_args.args[0])
+            self.assertEqual(run.call_args.kwargs["env"]["PATH"], "/usr/bin")
+            self.assertNotIn("PYTHONPATH", run.call_args.kwargs["env"])
+
+            with (
+                patch.object(sys, "argv", ["setup.py", "--check-project", str(workspace)]),
+                patch.dict(sys.modules, {"yaml": None}),
+                self.assertRaisesRegex(ValueError, "configuration-only"),
+            ):
+                SETUP.main()
+
+    def test_ready_check_rejects_unusable_database_mapping(self):
+        with (
+            patch.object(sys, "argv", ["setup.py", "--check-ready", "/checkout"]),
+            patch.object(SETUP.engine, "state_dir", return_value=Path("/state,invalid")),
+            self.assertRaisesRegex(ValueError, "commas or equals"),
+        ):
+            SETUP.main()
+
+    def test_workspace_setup_rejects_unusable_database_mapping_before_writes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            directory = base / "state=invalid"
+            workspace = base / "checkout"
+            (workspace / ".git").mkdir(parents=True)
+            with (
+                patch.object(sys, "argv", ["setup.py", "--workspace", str(workspace)]),
+                patch.object(SETUP.engine, "state_dir", return_value=directory),
+                self.assertRaisesRegex(ValueError, "commas or equals"),
+            ):
+                SETUP.main()
+            self.assertFalse(directory.exists())
 
     def test_inherited_lock_remains_held_after_launcher_exit(self):
         with tempfile.TemporaryDirectory() as temporary:

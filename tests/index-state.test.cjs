@@ -1,5 +1,5 @@
 const assert = require("node:assert/strict");
-const { mkdtempSync, mkdirSync, realpathSync, readdirSync, rmSync, writeFileSync } = require("node:fs");
+const { mkdtempSync, mkdirSync, realpathSync, readdirSync, rmSync, symlinkSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
@@ -19,6 +19,75 @@ function createWorkspace() {
   const env = { ...process.env, COPILOT_INDEXING_HOME: state };
   mkdirSync(path.join(root, ".git"), { recursive: true });
   return { root: realpathSync(root), state, env };
+}
+
+function recordPython(state, python) {
+  const recorded = path.join(state, "bin", "python");
+  mkdirSync(path.dirname(recorded), { recursive: true });
+  symlinkSync(python, recorded);
+  writeFileSync(path.join(state, "config.json"), JSON.stringify({ python: recorded }));
+}
+
+async function startLockHolder(python, lock, timeout = 10_000) {
+  const child = spawn(python, ["-I", "-c", [
+    "import fcntl, sys",
+    "f = open(sys.argv[1], 'w')",
+    "fcntl.flock(f, fcntl.LOCK_EX)",
+    "print('ready', flush=True)",
+    "sys.stdin.read()",
+  ].join("\n"), lock], { stdio: ["pipe", "pipe", "pipe"] });
+  child.on("error", () => {});
+  child.stdin.on("error", () => {});
+  let stderr = "";
+  child.stderr.on("data", (chunk) => { stderr += chunk.toString(); });
+  const closed = new Promise((resolve) => child.once("close", resolve));
+  const stop = async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.stdin.end();
+      const timer = setTimeout(() => child.kill("SIGKILL"), 1_000);
+      try {
+        await closed;
+      } finally {
+        clearTimeout(timer);
+      }
+    } else {
+      await closed;
+    }
+  };
+  try {
+    await new Promise((resolve, reject) => {
+      let output = "";
+      const cleanup = () => {
+        clearTimeout(timer);
+        child.stdout.removeListener("data", onData);
+        child.removeListener("error", onError);
+        child.removeListener("close", onClose);
+      };
+      const onData = (chunk) => {
+        output += chunk.toString();
+        if (output.includes("ready\n")) {
+          cleanup();
+          resolve();
+        }
+      };
+      const onError = (error) => { cleanup(); reject(error); };
+      const onClose = (code, signal) => {
+        cleanup();
+        reject(new Error(`Lock holder exited before readiness (${signal || code}): ${stderr}`));
+      };
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(new Error(`Timed out waiting for lock holder readiness: ${stderr}`));
+      }, timeout);
+      child.stdout.on("data", onData);
+      child.once("error", onError);
+      child.once("close", onClose);
+    });
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+  return stop;
 }
 
 function createReadyIndex(root, state) {
@@ -91,21 +160,31 @@ test("distinguishes missing and ready indexes", () => {
 test("does not offer setup while a setup process is active with an empty lock file", async () => {
   const { root, state, env } = createWorkspace();
   mkdirSync(state, { recursive: true });
-  const process = spawn("python3.13", ["-c", [
-    "import fcntl, sys",
-    "f = open(sys.argv[1], 'w')",
-    "fcntl.flock(f, fcntl.LOCK_EX)",
-    "print('ready', flush=True)",
-    "sys.stdin.read()",
-  ].join("\n"), path.join(state, ".setup.lock")], { stdio: ["pipe", "pipe", "pipe"] });
+  const python = indexState.findPython(env);
+  recordPython(state, python);
+  const stop = await startLockHolder(python, path.join(state, ".setup.lock"));
   try {
-    await once(process.stdout, "data");
-    assert.equal(indexState.indexStatus(root, env).status, "setup-in-progress");
+    const isolated = { ...env, PATH: "relative-only" };
+    assert.equal(indexState.indexStatus(root, isolated).status, "setup-in-progress");
     assert.equal(indexState.shouldOfferSetup(root, "setup-in-progress", false), false);
+    const discovery = path.join(state, "discovery");
+    mkdirSync(discovery);
+    symlinkSync(python, path.join(discovery, "python3.11"));
+    writeFileSync(path.join(state, "config.json"), "{");
+    assert.equal(indexState.indexStatus(root, { ...env, PATH: discovery }).status, "setup-in-progress");
   } finally {
-    process.stdin.end();
-    await once(process, "close");
+    await stop();
   }
+});
+
+test("lock holder reports startup errors, premature exit, and timeout", async () => {
+  const { state, env } = createWorkspace();
+  mkdirSync(state, { recursive: true });
+  await assert.rejects(startLockHolder(path.join(state, "missing"), path.join(state, "lock")), /ENOENT/);
+  await assert.rejects(startLockHolder(indexState.findPython(env), state), /exited before readiness/);
+  const waiting = path.join(state, "waiting");
+  writeFileSync(waiting, "#!/bin/sh\nread ignored\n", { mode: 0o700 });
+  await assert.rejects(startLockHolder(waiting, path.join(state, "lock"), 50), /Timed out/);
 });
 
 test("surfaces invalid project configuration rather than offering setup", () => {
@@ -121,12 +200,69 @@ test("surfaces invalid project configuration rather than offering setup", () => 
 test("recovers a pre-worker journal and blocks an uncertain one", () => {
   const { root, state, env } = createWorkspace();
   mkdirSync(state, { recursive: true });
+  recordPython(state, indexState.findPython(env));
+  const isolated = { ...env, PATH: "relative-only" };
   writeFileSync(path.join(state, ".setup.lock"), "");
   const journal = path.join(state, ".setup.pending");
   writeFileSync(journal, JSON.stringify({ version: 1, phase: "created", workspace: root }));
-  assert.equal(indexState.indexStatus(root, env).status, "missing");
+  assert.equal(indexState.indexStatus(root, isolated).status, "missing");
   writeFileSync(journal, JSON.stringify({ version: 1, phase: "active", workspace: root }));
-  assert.equal(indexState.indexStatus(root, env).status, "invalid");
+  assert.equal(indexState.indexStatus(root, isolated).status, "invalid");
+});
+
+test("lock checks discover Python when configuration is absent or invalid", () => {
+  const { root, state, env } = createWorkspace();
+  mkdirSync(state, { recursive: true });
+  writeFileSync(path.join(state, ".setup.lock"), "");
+  const config = path.join(state, "config.json");
+  const discovery = path.join(state, "discovery");
+  mkdirSync(discovery);
+  const candidate = path.join(discovery, "python3.11");
+  symlinkSync(indexState.findPython(env), candidate);
+  const directoryPython = path.join(state, "directory", "python");
+  mkdirSync(directoryPython, { recursive: true });
+  const isolated = { ...env, PATH: discovery };
+  for (const contents of [null, "{", JSON.stringify({ python: "relative/python" }),
+    JSON.stringify({ python: path.join(state, "missing", "python") }),
+    JSON.stringify({ python: candidate }), JSON.stringify({ python: directoryPython })]) {
+    if (contents !== null) writeFileSync(config, contents);
+    assert.equal(indexState.indexStatus(root, isolated).status, "missing");
+  }
+  writeFileSync(path.join(state, ".setup.pending"), JSON.stringify({
+    version: 1, phase: "active", workspace: root,
+  }));
+  assert.equal(indexState.indexStatus(root, isolated).status, "invalid");
+  assert.throws(() => indexState.indexStatus(root, { ...env, PATH: "relative-only" }),
+    /Cannot check indexing setup lock: PATH has no absolute directories/);
+});
+
+test("absolute recorded interpreter receives a safe PATH even without discovery directories", () => {
+  const { root, state, env } = createWorkspace();
+  createReadyIndex(root, state);
+  writeFileSync(path.join(state, "bin", "python"), [
+    "#!/bin/sh",
+    "[ \"$PATH\" = /dev/null ] || exit 1",
+    "if [ \"$3\" = --lock-status ]; then echo busy; fi",
+  ].join("\n"), { mode: 0o700 });
+  writeFileSync(path.join(state, ".setup.lock"), "");
+  assert.equal(indexState.indexStatus(root, { ...env, PATH: "relative-only" }).status, "setup-in-progress");
+});
+
+test("lock check failures from a recorded interpreter are not treated as idle", () => {
+  const { root, state, env } = createWorkspace();
+  mkdirSync(path.join(state, "bin"), { recursive: true });
+  const python = path.join(state, "bin", "python");
+  writeFileSync(python, "#!/bin/sh\necho 'lock probe failed' >&2\nexit 1\n", { mode: 0o700 });
+  writeFileSync(path.join(state, "config.json"), JSON.stringify({ python }));
+  writeFileSync(path.join(state, ".setup.lock"), "");
+  assert.throws(() => indexState.indexStatus(root, env), /Cannot check indexing setup lock: lock probe failed/);
+});
+
+test("unexpected configuration read failures do not fall back silently", () => {
+  const { root, state, env } = createWorkspace();
+  mkdirSync(path.join(state, "config.json"), { recursive: true });
+  writeFileSync(path.join(state, ".setup.lock"), "");
+  assert.throws(() => indexState.indexStatus(root, env), /Cannot check indexing setup lock/);
 });
 
 test("persists prompt suppression for the checkout", async () => {
