@@ -50,6 +50,10 @@ async function offerIndexSetup(session) {
     return;
   }
   const status = indexState.indexStatus(root);
+  if (status.status === "invalid") {
+    console.error(`Copilot indexing cannot use ${root}: ${status.reason}`);
+    return;
+  }
   if (!indexState.shouldOfferSetup(root, status.status, indexState.promptDisabled(root))) {
     return;
   }
@@ -61,7 +65,7 @@ async function offerIndexSetup(session) {
   }
 
   const choice = await session.ui.select(
-    `No local code index is ready for ${basename(root)}. Creating one may download dependencies and model files and update .gitignore.`,
+    `No local code index is ready for ${root}. Creating one may download dependencies and model files and update .gitignore.`,
     ["Create index", "Later", "Don't ask for this checkout"],
   );
   await indexState.handleChoice(root, choice, () =>

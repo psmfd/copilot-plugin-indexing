@@ -1,8 +1,8 @@
-const { createHash } = require("node:crypto");
-const { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } = require("node:fs");
+const { createHash, randomBytes } = require("node:crypto");
+const { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } = require("node:fs");
 const { homedir } = require("node:os");
 const path = require("node:path");
-const { execFile, spawn } = require("node:child_process");
+const { execFileSync, spawn } = require("node:child_process");
 
 const STATE_DIRECTORY_NAME = "copilot-indexing";
 
@@ -21,8 +21,9 @@ function resolveGitRoot(start) {
     return null;
   }
   let directory = realpathSync(start);
+  const home = realpathSync(homedir());
   while (true) {
-    if (existsSync(path.join(directory, ".git"))) {
+    if (directory !== home && existsSync(path.join(directory, ".git"))) {
       return directory;
     }
     const parent = path.dirname(directory);
@@ -37,44 +38,23 @@ function workspaceKey(root) {
   return createHash("sha256").update(Buffer.from(root, "utf8")).digest("hex");
 }
 
-function isProcessRunning(pid) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) {
-    return false;
-  }
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    if (error.code === "EPERM") {
-      return true;
-    }
-    if (error.code === "ESRCH") {
-      return false;
-    }
-    throw error;
-  }
-}
-
-function setupInProgress(directory) {
+function setupStatus(directory, env) {
   const lockPath = path.join(directory, ".setup.lock");
-  if (!existsSync(lockPath)) {
-    return false;
+  if (!existsSync(lockPath) && !existsSync(path.join(directory, ".setup.pending"))) {
+    return "idle";
   }
   try {
-    const contents = readFileSync(lockPath, "utf8");
-    if (!contents.trim()) {
-      return false;
+    const safeEnv = setupEnvironment(env);
+    const python = findPython(safeEnv);
+    const output = execFileSync(python, [
+      "-I", path.resolve(__dirname, "../../setup.py"), "--lock-status",
+    ], { env: safeEnv, encoding: "utf8", timeout: 10_000 }).trim();
+    if (!["idle", "busy", "interrupted", "recovered"].includes(output)) {
+      throw new Error(`unexpected lock status: ${output}`);
     }
-    const lock = JSON.parse(contents);
-    if (!Number.isSafeInteger(lock.pid) || lock.pid <= 0) {
-      throw new Error("lock does not contain a valid process ID");
-    }
-    return isProcessRunning(lock.pid);
+    return output;
   } catch (error) {
-    if (error.code === "ENOENT") {
-      return false;
-    }
-    throw new Error(`Cannot read indexing setup lock: ${error.message}`);
+    throw new Error(`Cannot check indexing setup lock: ${error.message}`);
   }
 }
 
@@ -84,8 +64,16 @@ function indexStatus(root, env = process.env) {
   }
   const canonicalRoot = realpathSync(root);
   const directory = stateDirectory(env);
-  if (setupInProgress(directory)) {
+  const setup = setupStatus(directory, env);
+  if (setup === "busy") {
     return { status: "setup-in-progress", root: canonicalRoot };
+  }
+  if (setup === "interrupted") {
+    return {
+      status: "invalid",
+      root: canonicalRoot,
+      reason: `A previous setup may still have active workers or daemon work. Investigate before recovering ${path.join(directory, ".setup.pending")}.`,
+    };
   }
 
   const markerPath = path.join(directory, "workspaces", workspaceKey(canonicalRoot));
@@ -112,6 +100,7 @@ function indexStatus(root, env = process.env) {
       marker.root !== canonicalRoot
       || typeof config.python !== "string"
       || !path.isAbsolute(config.python)
+      || path.basename(config.python) !== "python"
       || !existsSync(config.python)
       || typeof modelPath !== "string"
       || !path.isAbsolute(modelPath)
@@ -119,11 +108,19 @@ function indexStatus(root, env = process.env) {
     ) {
       return { status: "missing", root: canonicalRoot };
     }
+    execFileSync(config.python, [
+      "-I", path.resolve(__dirname, "../../setup.py"), "--check-ready", canonicalRoot,
+    ], { env: setupEnvironment(env), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+      timeout: 10_000 });
   } catch (error) {
     if (error.code === "ENOENT") {
       return { status: "missing", root: canonicalRoot };
     }
-    return { status: "invalid", root: canonicalRoot, reason: error.message };
+    return {
+      status: "invalid",
+      root: canonicalRoot,
+      reason: error.stderr?.toString().trim() || error.message,
+    };
   }
   return { status: "ready", root: canonicalRoot };
 }
@@ -155,9 +152,21 @@ function disablePrompt(root, env = process.env) {
     preferenceDirectory,
     `${workspaceKey(path.resolve(root))}.json`,
   );
-  writeFileSync(preferencePath, JSON.stringify({ disabled: true }) + "\n", {
-    mode: 0o600,
-  });
+  const temporaryPath = `${preferencePath}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+  try {
+    writeFileSync(temporaryPath, JSON.stringify({ disabled: true }) + "\n", {
+      mode: 0o600, flag: "wx",
+    });
+    renameSync(temporaryPath, preferencePath);
+  } finally {
+    try {
+      unlinkSync(temporaryPath);
+    } catch (error) {
+      if (error.code !== "ENOENT") {
+        throw error;
+      }
+    }
+  }
 }
 
 async function handleChoice(root, choice, setup, env = process.env) {
@@ -172,7 +181,16 @@ async function handleChoice(root, choice, setup, env = process.env) {
   return "later";
 }
 
-async function findPython(env = process.env) {
+function setupEnvironment(env) {
+  const safePath = (env.PATH || "/usr/bin:/bin").split(path.delimiter)
+    .filter((entry) => entry && path.isAbsolute(entry)).join(path.delimiter);
+  if (!safePath) {
+    throw new Error("PATH has no absolute directories for Python discovery.");
+  }
+  return { ...env, PATH: safePath };
+}
+
+function findPython(env = process.env) {
   const candidates = [
     "python3.13",
     "python3.12",
@@ -181,25 +199,22 @@ async function findPython(env = process.env) {
     "python",
   ];
   for (const candidate of candidates) {
-    try {
-      const { stdout, stderr } = await new Promise((resolve, reject) => {
-        execFile(candidate, ["--version"], { env, encoding: "utf8" }, (error, out, err) => {
-          if (error) {
-            reject(error);
-          } else {
-            resolve({ stdout: out, stderr: err });
-          }
+    for (const directory of env.PATH.split(path.delimiter)) {
+      const executable = path.join(directory, candidate);
+      try {
+        const stdout = execFileSync(executable, ["-I", "--version"], {
+          env, encoding: "utf8", timeout: 10_000,
         });
-      });
-      const version = `${stdout}${stderr}`.match(/Python (\d+)\.(\d+)/);
-      const major = version ? Number(version[1]) : 0;
-      const minor = version ? Number(version[2]) : 0;
-      if (major > 3 || (major === 3 && minor >= 11)) {
-        return candidate;
-      }
-    } catch (error) {
-      if (error.code !== "ENOENT" && error.code !== "EACCES") {
-        throw error;
+        const version = stdout.match(/Python (\d+)\.(\d+)/);
+        const major = version ? Number(version[1]) : 0;
+        const minor = version ? Number(version[2]) : 0;
+        if (major > 3 || (major === 3 && minor >= 11)) {
+          return executable;
+        }
+      } catch (error) {
+        if (error.code !== "ENOENT" && error.code !== "EACCES") {
+          throw error;
+        }
       }
     }
   }
@@ -210,33 +225,38 @@ function shouldOfferSetup(root, status, disabled) {
   return Boolean(root)
     && status !== "ready"
     && status !== "setup-in-progress"
+    && status !== "invalid"
     && !disabled;
 }
 
 function runSetup(root, pluginRoot, onOutput = () => {}, env = process.env) {
-  return findPython(env).then((python) => new Promise((resolve, reject) => {
-    const child = spawn(
-      python,
-      [path.join(pluginRoot, "setup.py"), "--workspace", root],
-      { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] },
-    );
-    let tail = "";
-    const collect = (chunk) => {
-      const text = chunk.toString();
-      tail = (tail + text).slice(-8_000);
-      onOutput(text);
-    };
-    child.stdout.on("data", collect);
-    child.stderr.on("data", collect);
-    child.once("error", reject);
-    child.once("close", (code) => {
-      if (code === 0) {
-        resolve();
-      } else {
-        reject(new Error(tail.trim() || `Index setup exited with status ${code}.`));
-      }
+  return Promise.resolve().then(() => {
+    const safeEnv = setupEnvironment(env);
+    const python = findPython(safeEnv);
+    return new Promise((resolve, reject) => {
+      const child = spawn(
+        python,
+        ["-I", path.join(pluginRoot, "setup.py"), "--workspace", root],
+        { cwd: root, env: safeEnv, stdio: ["ignore", "pipe", "pipe"] },
+      );
+      let tail = "";
+      const collect = (chunk) => {
+        const text = chunk.toString();
+        tail = (tail + text).slice(-8_000);
+        onOutput(text);
+      };
+      child.stdout.on("data", collect);
+      child.stderr.on("data", collect);
+      child.once("error", reject);
+      child.once("close", (code) => {
+        if (code === 0) {
+          resolve();
+        } else {
+          reject(new Error(tail.trim() || `Index setup exited with status ${code}.`));
+        }
+      });
     });
-  }));
+  });
 }
 
 module.exports = {

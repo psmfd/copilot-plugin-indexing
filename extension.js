@@ -64,11 +64,15 @@ async function offerSetup(root) {
   pendingRoots.add(root);
   try {
     const status = indexState.indexStatus(root);
+    if (status.status === "invalid") {
+      await vscode.window.showErrorMessage(`Copilot Indexing cannot use ${root}: ${status.reason}`);
+      return;
+    }
     if (!indexState.shouldOfferSetup(root, status.status, indexState.promptDisabled(root))) {
       return;
     }
     const choice = await vscode.window.showInformationMessage(
-      `No local code index is ready for ${path.basename(root)}. First setup may download dependencies and model files and update .gitignore.`,
+      `No local code index is ready for ${root}. First setup may download dependencies and model files and update .gitignore.`,
       "Create index",
       "Later",
       "Don't ask for this checkout",
@@ -89,10 +93,15 @@ async function checkWorkspace() {
     return;
   }
   try {
-    const roots = workspaceRoots().filter((root) => {
+    const roots = [];
+    for (const root of workspaceRoots()) {
       const status = indexState.indexStatus(root);
-      return indexState.shouldOfferSetup(root, status.status, indexState.promptDisabled(root));
-    });
+      if (status.status === "invalid") {
+        await vscode.window.showErrorMessage(`Copilot Indexing cannot use ${root}: ${status.reason}`);
+      } else if (indexState.shouldOfferSetup(root, status.status, indexState.promptDisabled(root))) {
+        roots.push(root);
+      }
+    }
     const root = await selectRoot(roots);
     if (root) {
       await offerSetup(root);
@@ -111,13 +120,17 @@ async function setupCommand() {
       await vscode.window.showWarningMessage("Trust this workspace before preparing its code index.");
       return;
     }
-    const root = await selectRoot(workspaceRoots());
-    if (!root) {
+    const roots = workspaceRoots();
+    if (roots.length === 0) {
       await vscode.window.showWarningMessage("Open a Git checkout to prepare a code index.");
       return;
     }
+    const root = await selectRoot(roots);
+    if (!root) {
+      return;
+    }
     const confirmed = await vscode.window.showWarningMessage(
-      `Create or refresh the local code index for ${path.basename(root)}?`,
+      `Create or refresh the local code index for ${root}?`,
       { modal: true },
       "Create index",
     );
@@ -142,4 +155,4 @@ function activate(context) {
   void checkWorkspace();
 }
 
-module.exports = { activate, checkWorkspace };
+module.exports = { activate, checkWorkspace, setupCommand };

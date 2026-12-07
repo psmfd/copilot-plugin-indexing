@@ -45,6 +45,19 @@ databases separate from existing Pi indexes. Run the same command again for an
 incremental refresh. Both clients use the same index for the same checkout on
 the same host. Automatic refresh is outside this prototype.
 
+Setup serializes workspace and configuration-only runs using a lock in the
+indexing state directory. A setup interrupted before it starts work, or after
+it records completion, is recovered automatically. If it stops during work,
+setup and onboarding report that recovery is required: the lock alone cannot
+prove that a subprocess or the CocoIndex daemon has stopped writing. Automatic
+recovery after a reboot is not currently supported.
+
+Before removing the `.setup.pending` file named in the error, verify that no
+setup subprocess or daemon indexing work remains. Do not remove it merely
+because the original setup process has exited. The next setup may need to
+repair partially written state; an existing index marker does not establish
+that an interrupted refresh completed.
+
 ### Set up or refresh from VS Code
 
 To run setup from VS Code without adding a task to each checkout, open the
@@ -94,12 +107,13 @@ the prompt. The check is local and does not download files or modify the
 checkout. Setup runs only after **Create index** is selected.
 
 For a true VS Code workspace-open prompt, package and install the companion
-extension separately from the Copilot plugin:
+extension separately from the Copilot plugin. Run these commands from the
+plugin repository root, which contains `package.json`:
 
 ```sh
 npm install --global @vscode/vsce
-npm run package
-code --install-extension copilot-indexing-0.1.0.vsix
+npm run package -- --out copilot-indexing.vsix
+code --install-extension copilot-indexing.vsix
 ```
 
 Alternatively, install the generated VSIX from VS Code's Extensions view.
@@ -109,6 +123,8 @@ which checkout to prepare. Use **Copilot Indexing: Set Up or Refresh** from the
 Command Palette to run setup manually. The extension requires VS Code 1.100 or
 newer; setup still requires Python 3.11+ and may download dependencies and
 model files after explicit consent.
+The confirmation identifies the full Git checkout root, which can be wider
+than the folder opened in VS Code.
 
 ## Load the plugin
 

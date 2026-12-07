@@ -42,6 +42,11 @@ def setup_lock(directory, workspace):
                 f"Index setup is already running for "
                 f"{existing.get('workspace', 'another checkout')}."
             ) from error
+        if recover_journal(directory) == "interrupted":
+            raise ValueError(recovery_message(directory))
+        journal = {"version": 1, "phase": "created",
+                   "workspace": str(workspace) if workspace else None}
+        write_journal(directory, journal)
         os.ftruncate(descriptor, 0)
         os.write(descriptor, json.dumps({
             "pid": os.getpid(),
@@ -49,11 +54,83 @@ def setup_lock(directory, workspace):
         }).encode())
         os.fsync(descriptor)
         try:
-            yield
+            yield descriptor, journal
+            journal["phase"] = "completed"
+            write_journal(directory, journal)
+            remove_journal(directory)
         finally:
             os.ftruncate(descriptor, 0)
             os.fsync(descriptor)
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
+    finally:
+        os.close(descriptor)
+
+
+def recovery_message(directory):
+    return (
+        "A previous indexing setup may still have active workers or daemon work. "
+        f"Recovery requires verifying all writers have stopped: {directory / '.setup.pending'}"
+    )
+
+
+def write_journal(directory, journal):
+    with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(journal, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+            temporary.replace(directory / ".setup.pending")
+            sync_directory(directory)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def sync_directory(directory):
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def remove_journal(directory):
+    (directory / ".setup.pending").unlink()
+    sync_directory(directory)
+
+
+def recover_journal(directory):
+    journal_path = directory / ".setup.pending"
+    try:
+        journal = json.loads(journal_path.read_text())
+    except FileNotFoundError:
+        return "idle"
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return "interrupted"
+    if (
+        not isinstance(journal, dict)
+        or journal.get("version") != 1
+        or journal.get("phase") not in ("created", "active", "completed")
+        or not (journal.get("workspace") is None or isinstance(journal.get("workspace"), str))
+    ):
+        return "interrupted"
+    if journal["phase"] == "active":
+        return "interrupted"
+    remove_journal(directory)
+    return "recovered"
+
+
+def lock_status(directory):
+    lock_path = directory / ".setup.lock"
+    try:
+        descriptor = os.open(lock_path, os.O_RDONLY)
+    except FileNotFoundError:
+        return "interrupted" if (directory / ".setup.pending").exists() else "idle"
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return "busy"
+        return recover_journal(directory)
     finally:
         os.close(descriptor)
 
@@ -73,7 +150,7 @@ def write_json(path, value):
             temporary.unlink(missing_ok=True)
 
 
-def installed_python(directory, existing_ccc):
+def installed_python(directory, existing_ccc, lock_fd):
     if existing_ccc:
         ccc = existing_ccc.expanduser().resolve(strict=True)
         if ccc.name != "ccc" or not (ccc.parent.parent / "pyvenv.cfg").is_file():
@@ -86,13 +163,13 @@ def installed_python(directory, existing_ccc):
     try:
         subprocess.run(
             [python, "-I", Path(__file__).resolve(), "--check-toolchain"],
-            check=True, capture_output=True,
+            check=True, capture_output=True, pass_fds=(lock_fd,),
         )
     except subprocess.CalledProcessError:
         subprocess.run(
             [python, "-I", "-m", "pip", "install", "--upgrade",
              f"cocoindex-code[full]=={engine.VERSION}", "transformers>=5.3.0"],
-            check=True,
+            check=True, pass_fds=(lock_fd,),
         )
     return python
 
@@ -137,7 +214,7 @@ def prepare_model(directory):
     return model
 
 
-def configure(directory, workspace):
+def configure(directory, workspace, lock_fd):
     engine.check_toolchain()
     model = prepare_model(directory)
     write_json(directory / "engine" / "global_settings.yml", engine.model_settings(model))
@@ -155,10 +232,10 @@ def configure(directory, workspace):
         engine.check_project_settings(root)
     else:
         subprocess.run(engine.ccc_command(["init", "--force"]), cwd=root,
-                       env=engine.runtime_env(directory), check=True)
+                       env=engine.runtime_env(directory), check=True, pass_fds=(lock_fd,))
     engine.check_project_settings(root)
     subprocess.run(engine.ccc_command(["index"]), cwd=root,
-                   env=engine.runtime_env(directory), check=True)
+                   env=engine.runtime_env(directory), check=True, pass_fds=(lock_fd,))
     write_json(engine.workspace_marker(directory, root), {"root": str(root)})
     print(f"Index ready for {root}")
 
@@ -169,14 +246,34 @@ def main():
     parser.add_argument("--ccc", type=Path, help="reuse ccc from an existing pinned virtual environment")
     parser.add_argument("--check-toolchain", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--configure", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--lock-fd", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--lock-status", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--check-ready", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.check_toolchain:
         engine.check_toolchain()
         return
 
     directory = engine.state_dir()
+    if args.lock_status:
+        print(lock_status(directory))
+        return
+    if args.check_ready:
+        engine.check_toolchain()
+        settings = json.loads((directory / "engine" / "global_settings.yml").read_text())
+        if settings != engine.model_settings(directory / "models" / engine.REVISION):
+            raise ValueError("The local model configuration has changed. Run setup.")
+        engine.check_project_settings(args.check_ready)
+        return
     if args.configure:
-        configure(directory, args.workspace)
+        if args.lock_fd is None:
+            raise ValueError("Internal configuration requires the setup lock.")
+        descriptor_stat = os.fstat(args.lock_fd)
+        lock_stat = (directory / ".setup.lock").stat()
+        if (descriptor_stat.st_dev, descriptor_stat.st_ino) != (lock_stat.st_dev, lock_stat.st_ino):
+            raise ValueError("Invalid setup lock descriptor.")
+        fcntl.flock(args.lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        configure(directory, args.workspace, args.lock_fd)
         return
 
     if sys.version_info < (3, 11) or os.name != "posix":
@@ -189,13 +286,14 @@ def main():
         if root != workspace:
             raise ValueError(f"Pass the checkout root to --workspace: {root}")
 
-    def run_setup():
+    def run_setup(lock_fd):
         config = directory / "config.json"
         if args.ccc is None and config.is_file():
             python = Path(json.loads(config.read_text())["python"])
         else:
-            python = installed_python(directory, args.ccc)
-        command = [python, "-I", Path(__file__).resolve(), "--configure"]
+            python = installed_python(directory, args.ccc, lock_fd)
+        command = [python, "-I", Path(__file__).resolve(), "--configure",
+                   "--lock-fd", str(lock_fd)]
         if workspace:
             command.extend(("--workspace", workspace))
         keys = (
@@ -205,13 +303,12 @@ def main():
         )
         env = {key: os.environ[key] for key in keys if key in os.environ}
         env["HF_HUB_DISABLE_TELEMETRY"] = "1"
-        subprocess.run(command, env=env, check=True)
+        subprocess.run(command, env=env, check=True, pass_fds=(lock_fd,))
 
-    if workspace:
-        with setup_lock(directory, workspace):
-            run_setup()
-    else:
-        run_setup()
+    with setup_lock(directory, workspace) as (lock_fd, journal):
+        journal["phase"] = "active"
+        write_journal(directory, journal)
+        run_setup(lock_fd)
 
 
 if __name__ == "__main__":
