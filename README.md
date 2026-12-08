@@ -35,6 +35,15 @@ and stores the model, executable location, engine configuration, and indexes
 under `~/.config/copilot-indexing`. Set the same absolute
 `COPILOT_INDEXING_HOME` in both clients and during setup if you need another
 location. The default location works when VS Code is launched from the desktop.
+Treat this directory as a local trust anchor: keep it outside checkouts and
+other workspace-controlled locations, and do not point it at state managed by
+untrusted software. The pre-consent check accepts only its recorded Python
+from the managed `venv` or a recorded `ccc` virtual environment with a valid
+`pyvenv.cfg`; it does not run Python found on `PATH`. Supported stdlib `venv`
+and Virtualenv symlinks must resolve to the base interpreter identified by
+their environment's configuration. If the interpreter is missing, relocated,
+or outside these layouts, startup reports an invalid setup rather than
+discovering or running a replacement interpreter.
 The runtime uses local embeddings and requires no embedding API key.
 The host must allow CocoIndex's local daemon to bind a Unix socket.
 
@@ -119,6 +128,11 @@ stop asking for that checkout. This requires a Copilot host that exposes UI
 elicitation; hosts without that capability report the missing index and skip
 the prompt. The check is local and does not download files or modify the
 checkout. Setup runs only after **Create index** is selected.
+The startup check uses a minimal environment allowlist and omits dynamic-loader
+and Python startup/configuration variables. Python discovery from `PATH` is
+reserved for setup after that explicit choice; workspace-controlled candidates
+are excluded. Consented setup passes `PIP_INDEX_URL` to pip for configured
+package mirrors; pre-consent checks do not receive it.
 
 For a true VS Code workspace-open prompt, package and install the companion
 extension separately from the Copilot plugin. Run these commands from the
