@@ -1,5 +1,5 @@
 const { createHash, randomBytes } = require("node:crypto");
-const { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require("node:fs");
+const { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require("node:fs");
 const { homedir } = require("node:os");
 const path = require("node:path");
 const { execFileSync, spawn } = require("node:child_process");
@@ -38,20 +38,97 @@ function workspaceKey(root) {
   return createHash("sha256").update(Buffer.from(root, "utf8")).digest("hex");
 }
 
-function validRecordedPython(python) {
-  return typeof python === "string"
-    && path.isAbsolute(python)
-    && path.basename(python) === "python"
-    && Boolean(statSync(python, { throwIfNoEntry: false })?.isFile());
+function isWithin(candidate, directory) {
+  const relative = path.relative(directory, candidate);
+  return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`)
+    && !path.isAbsolute(relative));
 }
 
-function setupStatus(directory, env) {
-  const lockPath = path.join(directory, ".setup.lock");
-  if (!existsSync(lockPath) && !existsSync(path.join(directory, ".setup.pending"))) {
-    return "idle";
+function venvConfiguration(venvRoot) {
+  let contents;
+  try {
+    contents = readFileSync(path.join(venvRoot, "pyvenv.cfg"), "utf8");
+  } catch {
+    return null;
+  }
+  const values = Object.fromEntries(contents.split(/\r?\n/).flatMap((line) => {
+    const match = line.match(/^\s*([^#=]+?)\s*=\s*(.*?)\s*$/);
+    return match ? [[match[1].toLowerCase(), match[2]]] : [];
+  }));
+  const minor = values.version?.match(/^3\.(\d+)(?:\.|$)/);
+  if (!path.isAbsolute(values.home || "") || !minor || Number(minor[1]) < 11) {
+    return null;
+  }
+  if (values.executable && !path.isAbsolute(values.executable)) {
+    return null;
+  }
+  return values;
+}
+
+function validRecordedPython(python, directory, workspace) {
+  if (typeof python !== "string" || !path.isAbsolute(python) || path.basename(python) !== "python") {
+    return false;
   }
   try {
-    const safeEnv = setupEnvironment(env);
+    const resolvedPython = realpathSync(python);
+    const binDirectory = realpathSync(path.dirname(python));
+    const venvRoot = realpathSync(path.dirname(binDirectory));
+    const stateRoot = realpathSync(directory);
+    const resolvedWorkspace = workspace ? realpathSync(workspace) : null;
+    const executable = statSync(python);
+    accessSync(python, constants.X_OK);
+    if (
+      !executable.isFile()
+      || path.basename(binDirectory) !== "bin"
+      || (resolvedWorkspace && (
+        isWithin(venvRoot, resolvedWorkspace)
+        || isWithin(resolvedPython, resolvedWorkspace)
+        || isWithin(stateRoot, resolvedWorkspace)
+      ))
+    ) {
+      return false;
+    }
+
+    const config = venvConfiguration(venvRoot);
+    if (
+      !config
+      || !statSync(realpathSync(config.home)).isDirectory()
+      || resolveGitRoot(venvRoot)
+      || resolveGitRoot(stateRoot)
+    ) {
+      return false;
+    }
+    const managedVenv = venvRoot === path.join(stateRoot, "venv");
+    const ccc = path.join(binDirectory, "ccc");
+    const externalCccVenv = !managedVenv
+      && existsSync(ccc)
+      && statSync(ccc).isFile()
+      && realpathSync(ccc).startsWith(`${binDirectory}${path.sep}`);
+    if (!managedVenv && !externalCccVenv) {
+      return false;
+    }
+
+    if (isWithin(resolvedPython, venvRoot)) {
+      return true;
+    }
+    if (!lstatSync(python).isSymbolicLink() || !path.isAbsolute(config.executable || "")) {
+      return false;
+    }
+    const expectedBase = realpathSync(config.executable);
+    return resolvedPython === expectedBase
+      && path.dirname(expectedBase) === realpathSync(config.home);
+  } catch {
+    return false;
+  }
+}
+
+function setupStatus(directory, env, workspace) {
+  const lockPath = path.join(directory, ".setup.lock");
+  if (!existsSync(lockPath) && !existsSync(path.join(directory, ".setup.pending"))) {
+    return { status: "idle" };
+  }
+  try {
+    const safeEnv = setupEnvironment(env, workspace);
     let recordedPython;
     try {
       recordedPython = JSON.parse(readFileSync(path.join(directory, "config.json"), "utf8"))?.python;
@@ -60,16 +137,26 @@ function setupStatus(directory, env) {
         throw error;
       }
     }
-    const python = validRecordedPython(recordedPython) ? recordedPython : findPython(env);
+    if (!validRecordedPython(recordedPython, directory, workspace)) {
+      return {
+        status: "invalid",
+        reason: "A setup lock or journal exists, but no trusted recorded Python interpreter is available.",
+      };
+    }
+    const python = recordedPython;
+    safeEnv.COPILOT_INDEXING_HOME = directory;
     const output = execFileSync(python, [
       "-I", path.resolve(__dirname, "../../setup.py"), "--lock-status",
     ], { env: safeEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 10_000 }).trim();
     if (!["idle", "busy", "interrupted", "recovered"].includes(output)) {
       throw new Error(`unexpected lock status: ${output}`);
     }
-    return output;
+    return { status: output };
   } catch (error) {
-    throw new Error(`Cannot check indexing setup lock: ${error.stderr?.toString().trim() || error.message}`);
+    return {
+      status: "invalid",
+      reason: `Cannot check indexing setup lock: ${error.stderr?.toString().trim() || error.message}`,
+    };
   }
 }
 
@@ -79,11 +166,14 @@ function indexStatus(root, env = process.env) {
   }
   const canonicalRoot = realpathSync(root);
   const directory = stateDirectory(env);
-  const setup = setupStatus(directory, env);
-  if (setup === "busy") {
+  const setup = setupStatus(directory, env, canonicalRoot);
+  if (setup.status === "invalid") {
+    return { status: "invalid", root: canonicalRoot, reason: setup.reason };
+  }
+  if (setup.status === "busy") {
     return { status: "setup-in-progress", root: canonicalRoot };
   }
-  if (setup === "interrupted") {
+  if (setup.status === "interrupted") {
     return {
       status: "invalid",
       root: canonicalRoot,
@@ -111,18 +201,28 @@ function indexStatus(root, env = process.env) {
     const config = JSON.parse(readFileSync(configPath, "utf8"));
     const globalSettings = JSON.parse(readFileSync(globalSettingsPath, "utf8"));
     const modelPath = globalSettings.embedding?.model;
+    if (marker.root !== canonicalRoot) {
+      return { status: "missing", root: canonicalRoot };
+    }
+    if (!validRecordedPython(config.python, directory, canonicalRoot)) {
+      return {
+        status: "invalid",
+        root: canonicalRoot,
+        reason: "The recorded Python interpreter is not in a trusted virtual environment.",
+      };
+    }
     if (
-      marker.root !== canonicalRoot
-      || !validRecordedPython(config.python)
-      || typeof modelPath !== "string"
+      typeof modelPath !== "string"
       || !path.isAbsolute(modelPath)
       || !existsSync(path.join(modelPath, "model.safetensors"))
     ) {
       return { status: "missing", root: canonicalRoot };
     }
+    const safeEnv = setupEnvironment(env, canonicalRoot);
+    safeEnv.COPILOT_INDEXING_HOME = directory;
     execFileSync(config.python, [
       "-I", path.resolve(__dirname, "../../setup.py"), "--check-ready", canonicalRoot,
-    ], { env: setupEnvironment(env), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+    ], { env: safeEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
       timeout: 10_000 });
   } catch (error) {
     if (error.code === "ENOENT") {
@@ -193,18 +293,46 @@ async function handleChoice(root, choice, setup, env = process.env) {
   return "later";
 }
 
-function sanitizedPath(env) {
+function sanitizedPath(env, workspace) {
   return (env.PATH ?? "/usr/bin:/bin").split(path.delimiter)
-    .filter((entry) => entry && path.isAbsolute(entry)).join(path.delimiter);
+    .filter((entry) => {
+      if (!entry || !path.isAbsolute(entry)) {
+        return false;
+      }
+      if (!workspace) {
+        return true;
+      }
+      try {
+        return !isWithin(realpathSync(entry), realpathSync(workspace));
+      } catch {
+        return false;
+      }
+    }).join(path.delimiter);
 }
 
-function setupEnvironment(env) {
+function setupEnvironment(env, workspace) {
+  const keys = ["HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "COPILOT_INDEXING_HOME"];
+  const safeEnv = Object.fromEntries(keys.filter((key) => env[key] !== undefined)
+    .map((key) => [key, env[key]]));
   // An empty PATH would search the current directory; use a non-directory instead.
-  return { ...env, PATH: sanitizedPath(env) || "/dev/null" };
+  safeEnv.PATH = sanitizedPath(env, workspace) || "/dev/null";
+  return safeEnv;
 }
 
-function findPython(env = process.env) {
-  const safePath = sanitizedPath(env);
+function setupRunEnvironment(env, workspace) {
+  const keys = [
+    "HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "COPILOT_INDEXING_HOME",
+    "HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HTTPS_PROXY", "HTTP_PROXY",
+    "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
+  ];
+  return { ...setupEnvironment(env, workspace), ...Object.fromEntries(keys
+    .filter((key) => env[key] !== undefined && key !== "PATH")
+    .map((key) => [key, env[key]])) };
+}
+
+function findPython(env = process.env, workspace) {
+  const safePath = sanitizedPath(env, workspace);
   if (!safePath) {
     throw new Error("PATH has no absolute directories for Python discovery.");
   }
@@ -217,11 +345,19 @@ function findPython(env = process.env) {
     "python",
   ];
   for (const candidate of candidates) {
-    for (const directory of env.PATH.split(path.delimiter)) {
+    for (const directory of safePath.split(path.delimiter)) {
       const executable = path.join(directory, candidate);
       try {
+        const resolved = realpathSync(executable);
+        if (workspace && isWithin(resolved, realpathSync(workspace))) {
+          continue;
+        }
+        if (!statSync(resolved).isFile()) {
+          continue;
+        }
+        accessSync(resolved, constants.X_OK);
         const stdout = execFileSync(executable, ["-I", "--version"], {
-          env, encoding: "utf8", timeout: 10_000,
+          env: setupEnvironment(env, workspace), encoding: "utf8", timeout: 10_000,
         });
         const version = stdout.match(/Python (\d+)\.(\d+)/);
         const major = version ? Number(version[1]) : 0;
@@ -249,8 +385,8 @@ function shouldOfferSetup(root, status, disabled) {
 
 function runSetup(root, pluginRoot, onOutput = () => {}, env = process.env) {
   return Promise.resolve().then(() => {
-    const safeEnv = setupEnvironment(env);
-    const python = findPython(env);
+    const safeEnv = setupRunEnvironment(env, root);
+    const python = findPython(env, root);
     return new Promise((resolve, reject) => {
       const child = spawn(
         python,
