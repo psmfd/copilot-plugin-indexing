@@ -148,6 +148,27 @@ class SetupLockTests(unittest.TestCase):
                            capture_output=True, text=True)
             self.assertFalse(journal_path.exists())
 
+    def test_lock_status_cli_recovers_safe_journals_without_recorded_interpreter(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / ".setup.lock").touch()
+            journal_path = directory / ".setup.pending"
+            env = {**os.environ, "COPILOT_INDEXING_HOME": str(directory)}
+            command = [sys.executable, "-I", str(ROOT / "setup.py"), "--lock-status"]
+            for phase in ("created", "completed", "active"):
+                SETUP.write_journal(directory, {
+                    "version": 1, "phase": phase, "workspace": None,
+                })
+                result = subprocess.run(command, env=env, check=True, capture_output=True, text=True)
+                self.assertEqual(result.stdout.strip(), "interrupted" if phase == "active" else "recovered")
+                self.assertEqual(journal_path.exists(), phase == "active")
+
+            SETUP.remove_journal(directory)
+            with SETUP.setup_lock(directory, None):
+                result = subprocess.run(command, env=env, check=True, capture_output=True, text=True)
+                self.assertEqual(result.stdout.strip(), "busy")
+                self.assertTrue(journal_path.exists())
+
     def test_invalid_existing_settings_are_rejected_before_shared_writes(self):
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)

@@ -56,10 +56,24 @@ the same host. Automatic refresh is outside this prototype.
 
 Setup serializes workspace and configuration-only runs using a lock in the
 indexing state directory. A setup interrupted before it starts work, or after
-it records completion, is recovered automatically. If it stops during work,
-setup and onboarding report that recovery is required: the lock alone cannot
-prove that a subprocess or the CocoIndex daemon has stopped writing. Automatic
-recovery after a reboot is not currently supported.
+it records completion, is recovered automatically when the lock can be
+checked. Automatic onboarding checks need a trusted recorded interpreter to
+inspect the lock; without one, they report an invalid state and require manual
+inspection. If setup stops during work, setup and onboarding report that
+recovery is required: the lock alone cannot prove that a subprocess or the
+CocoIndex daemon has stopped writing. Automatic recovery after a reboot is not
+currently supported.
+
+If onboarding reports that a lock or journal exists without a trusted
+recorded interpreter, use a trusted Python 3.11+ interpreter and the same
+`COPILOT_INDEXING_HOME` as the affected setup. From the plugin checkout, run
+`python3.13 -I ./setup.py --lock-status` (substitute your trusted interpreter).
+This command acquires the shared lock before checking the journal:
+
+* `recovered`: a safe pre-work or completed journal was cleared; retry setup.
+* `idle`: no journal needs recovery; retry setup.
+* `busy`: setup holds the lock; wait for it to finish before retrying.
+* `interrupted`: the state is uncertain; follow the recovery procedure below.
 
 To recover an interrupted setup, use the same `COPILOT_INDEXING_HOME` as the
 affected setup and a Python 3.11+ interpreter. From the plugin checkout:
@@ -131,8 +145,10 @@ checkout. Setup runs only after **Create index** is selected.
 The startup check uses a minimal environment allowlist and omits dynamic-loader
 and Python startup/configuration variables. Python discovery from `PATH` is
 reserved for setup after that explicit choice; workspace-controlled candidates
-are excluded. Consented setup passes `PIP_INDEX_URL` to pip for configured
-package mirrors; pre-consent checks do not receive it.
+are excluded. Consented setup passes `PIP_INDEX_URL`, `PIP_EXTRA_INDEX_URL`,
+and `PIP_CONFIG_FILE` to pip; pre-consent checks and discovery probes do not
+receive them. An extra index or configuration file can change package sources,
+so use only settings and sources you trust.
 
 For a true VS Code workspace-open prompt, package and install the companion
 extension separately from the Copilot plugin. Run these commands from the
