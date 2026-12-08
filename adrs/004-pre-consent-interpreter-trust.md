@@ -1,6 +1,6 @@
 # ADR-004: Pre-consent interpreter trust
 
-* Status: Accepted
+* Status: Superseded by ADR-005
 * Date: 2026-12-08
 
 ## Context and Problem Statement

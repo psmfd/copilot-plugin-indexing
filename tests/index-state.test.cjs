@@ -1,5 +1,5 @@
 const assert = require("node:assert/strict");
-const { existsSync, mkdtempSync, mkdirSync, realpathSync, readdirSync, rmSync, symlinkSync, writeFileSync } = require("node:fs");
+const { existsSync, mkdtempSync, mkdirSync, realpathSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
@@ -209,12 +209,69 @@ test("accepts a recorded external ccc virtual environment", () => {
   assert.equal(indexState.indexStatus(root, env).status, "missing");
 });
 
+test("accepts actual symlinked venvs created from system and copied-parent interpreters", () => {
+  const { root, state, env } = createWorkspace();
+  mkdirSync(state, { recursive: true });
+  writeFileSync(path.join(state, ".setup.lock"), "");
+  const python = indexState.findPython(env);
+  const parent = path.join(state, "parent");
+  execFileSync(python, ["-m", "venv", "--copies", "--without-pip", parent]);
+  for (const [name, creator] of [["system", python], ["nested", path.join(parent, "bin", "python")]]) {
+    const venv = path.join(state, name);
+    execFileSync(creator, ["-m", "venv", "--symlinks", "--without-pip", venv]);
+    writeFileSync(path.join(venv, "bin", "ccc"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+    writeFileSync(path.join(state, "config.json"), JSON.stringify({ python: path.join(venv, "bin", "python") }));
+    assert.equal(indexState.indexStatus(root, env).status, "missing", name);
+  }
+});
+
+test("accepts virtualenv metadata and rejects malformed or obsolete versions", () => {
+  const { root, state, env } = createWorkspace();
+  const venv = path.join(state, "external");
+  const python = recordExternalCccPython(venv, indexState.findPython(env));
+  const base = realpathSync(python);
+  const cfg = path.join(venv, "pyvenv.cfg");
+  const version = execFileSync(base, ["--version"], { encoding: "utf8" }).match(/Python ([\d.]+)/)[1];
+  const metadata = (value) => `home = ${path.dirname(base)}\nversion_info = ${value}\nbase-executable = ${base}\n`;
+  writeFileSync(path.join(state, "config.json"), JSON.stringify({ python }));
+  writeFileSync(path.join(state, ".setup.lock"), "");
+  writeFileSync(cfg, metadata(`${version}.final.0`));
+  assert.equal(indexState.indexStatus(root, env).status, "missing");
+  for (const badVersion of ["3.10.9", "3.13.invalid", "invalid"]) {
+    writeFileSync(cfg, metadata(badVersion));
+    assert.equal(indexState.indexStatus(root, env).status, "invalid", badVersion);
+  }
+  writeFileSync(cfg, metadata(`${version}.final.0`));
+  const marker = path.join(state, "unexpected-interpreter-ran");
+  const unrelated = path.join(state, "unrelated-python");
+  writeFileSync(unrelated, `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o700 });
+  unlinkSync(python);
+  symlinkSync(unrelated, python);
+  assert.equal(indexState.indexStatus(root, env).status, "invalid");
+  assert.equal(existsSync(marker), false);
+});
+
+test("rejects workspace-controlled creator metadata even when it resolves outside the workspace", () => {
+  const { root, state, env } = createWorkspace();
+  const venv = path.join(state, "external");
+  const python = recordExternalCccPython(venv, indexState.findPython(env));
+  const base = realpathSync(python);
+  const version = execFileSync(base, ["--version"], { encoding: "utf8" }).match(/Python ([\d.]+)/)[1];
+  const workspaceLink = path.join(root, "python");
+  symlinkSync(base, workspaceLink);
+  writeFileSync(path.join(venv, "pyvenv.cfg"),
+    `home = ${path.dirname(base)}\nversion = ${version}\nexecutable = ${workspaceLink}\n`);
+  writeFileSync(path.join(state, "config.json"), JSON.stringify({ python }));
+  writeFileSync(path.join(state, ".setup.lock"), "");
+  assert.equal(indexState.indexStatus(root, env).status, "invalid");
+});
+
 test("does not execute pre-consent checks with inherited loader or Python startup variables", () => {
   const { root, state, env } = createWorkspace();
   createReadyIndex(root, state);
   writeFileSync(path.join(state, "venv", "bin", "python"), [
     "#!/bin/sh",
-    'for key in LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH DYLD_FRAMEWORK_PATH DYLD_ROOT_PATH PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE PYTHONINSPECT PYTHONWARNINGS PYTHONEXECUTABLE; do',
+    'for key in LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH DYLD_FRAMEWORK_PATH DYLD_ROOT_PATH PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE PYTHONINSPECT PYTHONWARNINGS PYTHONEXECUTABLE PIP_INDEX_URL; do',
     '  eval "value=\\${$key-}"',
     '  [ -z "$value" ] || exit 9',
     "done",
@@ -238,6 +295,7 @@ test("does not execute pre-consent checks with inherited loader or Python startu
     PYTHONINSPECT: "1",
     PYTHONWARNINGS: "error",
     PYTHONEXECUTABLE: "/untrusted/python",
+    PIP_INDEX_URL: "https://example.invalid/simple",
   };
 
   assert.equal(indexState.indexStatus(root, polluted).status, "setup-in-progress");
@@ -429,6 +487,24 @@ test("setup ignores relative PATH entries outside the workspace and launches the
   });
   assert.equal(output, `trusted:${trusted}`);
   assert.equal(existsSync(marker), false);
+});
+
+test("passes the pip index only to consented setup and not the discovery probe", async () => {
+  const { root, state, env } = createWorkspace();
+  const bin = path.join(state, "bin");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(path.join(bin, "python3.13"), [
+    "#!/bin/sh",
+    'if [ "$2" = --version ]; then [ -z "${PIP_INDEX_URL+x}" ] || exit 1; echo "Python 3.13.0"; exit 0; fi',
+    'test "$PIP_INDEX_URL" = "https://example.invalid/simple" || exit 2',
+    'test -z "${LD_PRELOAD+x}" || exit 3',
+    "echo setup-env-ok",
+  ].join("\n"), { mode: 0o700 });
+  let output = "";
+  await indexState.runSetup(root, root, (text) => { output += text; }, {
+    ...env, PATH: bin, PIP_INDEX_URL: "https://example.invalid/simple", LD_PRELOAD: "/untrusted/library",
+  });
+  assert.equal(output.trim(), "setup-env-ok");
 });
 
 test("runs setup only after the explicit create choice", async () => {

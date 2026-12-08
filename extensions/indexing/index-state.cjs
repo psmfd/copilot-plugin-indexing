@@ -55,14 +55,34 @@ function venvConfiguration(venvRoot) {
     const match = line.match(/^\s*([^#=]+?)\s*=\s*(.*?)\s*$/);
     return match ? [[match[1].toLowerCase(), match[2]]] : [];
   }));
-  const minor = values.version?.match(/^3\.(\d+)(?:\.|$)/);
+  const minor = (values.version ?? values.version_info)
+    ?.match(/^3\.(\d+)(?:\.\d+(?:\.(?:alpha|beta|candidate|final)\.\d+)?)?$/);
   if (!path.isAbsolute(values.home || "") || !minor || Number(minor[1]) < 11) {
     return null;
   }
   if (values.executable && !path.isAbsolute(values.executable)) {
     return null;
   }
+  if (values["base-executable"] && !path.isAbsolute(values["base-executable"])) {
+    return null;
+  }
+  values.minor = minor[1];
   return values;
+}
+
+function matchesHomePython(home, minor, resolvedPython) {
+  for (const name of [`python3.${minor}`, "python3", "python"]) {
+    try {
+      if (realpathSync(path.join(home, name)) === resolvedPython) {
+        return true;
+      }
+    } catch (error) {
+      if (error.code !== "ENOENT") {
+        throw error;
+      }
+    }
+  }
+  return false;
 }
 
 function validRecordedPython(python, directory, workspace) {
@@ -93,6 +113,18 @@ function validRecordedPython(python, directory, workspace) {
     if (
       !config
       || !statSync(realpathSync(config.home)).isDirectory()
+      || (resolvedWorkspace && (
+        isWithin(path.resolve(config.home), resolvedWorkspace)
+        || isWithin(realpathSync(config.home), resolvedWorkspace)
+        || (config.executable && (
+          isWithin(path.resolve(config.executable), resolvedWorkspace)
+          || isWithin(realpathSync(config.executable), resolvedWorkspace)
+        ))
+        || (config["base-executable"] && (
+          isWithin(path.resolve(config["base-executable"]), resolvedWorkspace)
+          || isWithin(realpathSync(config["base-executable"]), resolvedWorkspace)
+        ))
+      ))
       || resolveGitRoot(venvRoot)
       || resolveGitRoot(stateRoot)
     ) {
@@ -111,12 +143,17 @@ function validRecordedPython(python, directory, workspace) {
     if (isWithin(resolvedPython, venvRoot)) {
       return true;
     }
-    if (!lstatSync(python).isSymbolicLink() || !path.isAbsolute(config.executable || "")) {
+    if (!lstatSync(python).isSymbolicLink()) {
       return false;
     }
-    const expectedBase = realpathSync(config.executable);
-    return resolvedPython === expectedBase
-      && path.dirname(expectedBase) === realpathSync(config.home);
+    if (config["base-executable"]) {
+      const base = config["base-executable"];
+      return realpathSync(path.dirname(base)) === realpathSync(config.home)
+        && realpathSync(base) === resolvedPython;
+    }
+    return Boolean(config.executable)
+      && statSync(realpathSync(config.executable)).isFile()
+      && matchesHomePython(config.home, config.minor, resolvedPython);
   } catch {
     return false;
   }
@@ -324,7 +361,7 @@ function setupRunEnvironment(env, workspace) {
     "HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "COPILOT_INDEXING_HOME",
     "HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HTTPS_PROXY", "HTTP_PROXY",
     "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "SSL_CERT_FILE",
-    "REQUESTS_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE", "PIP_INDEX_URL",
   ];
   return { ...setupEnvironment(env, workspace), ...Object.fromEntries(keys
     .filter((key) => env[key] !== undefined && key !== "PATH")
