@@ -71,7 +71,7 @@ function venvConfiguration(venvRoot) {
 }
 
 function matchesHomePython(home, minor, resolvedPython) {
-  for (const name of [`python3.${minor}`, "python3", "python"]) {
+  for (const name of [`python3.${minor}`, `python3.${minor}t`, "python3", "python"]) {
     try {
       if (realpathSync(path.join(home, name)) === resolvedPython) {
         return true;
@@ -177,7 +177,9 @@ function setupStatus(directory, env, workspace) {
     if (!validRecordedPython(recordedPython, directory, workspace)) {
       return {
         status: "invalid",
-        reason: "A setup lock or journal exists, but no trusted recorded Python interpreter is available.",
+        reason: "A setup lock or journal exists, but no trusted recorded Python interpreter is available. "
+          + "Use a trusted Python 3.11+ to run setup.py --lock-status with the same indexing home; "
+          + "see the README recovery instructions.",
       };
     }
     const python = recordedPython;
@@ -361,7 +363,7 @@ function setupRunEnvironment(env, workspace) {
     "HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "COPILOT_INDEXING_HOME",
     "HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HTTPS_PROXY", "HTTP_PROXY",
     "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "SSL_CERT_FILE",
-    "REQUESTS_CA_BUNDLE", "PIP_INDEX_URL",
+    "REQUESTS_CA_BUNDLE", "PIP_INDEX_URL", "PIP_CONFIG_FILE", "PIP_EXTRA_INDEX_URL",
   ];
   return { ...setupEnvironment(env, workspace), ...Object.fromEntries(keys
     .filter((key) => env[key] !== undefined && key !== "PATH")

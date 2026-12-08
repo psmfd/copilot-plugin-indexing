@@ -225,6 +225,32 @@ test("accepts actual symlinked venvs created from system and copied-parent inter
   }
 });
 
+test("accepts a free-threaded venv home without accepting unrelated targets", () => {
+  const { root, state, env } = createWorkspace();
+  const home = path.join(state, "base");
+  const bin = path.join(state, "external", "bin");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(bin, { recursive: true });
+  const base = path.join(home, "python3.13t");
+  writeFileSync(base, "#!/bin/sh\necho idle\n", { mode: 0o700 });
+  const python = path.join(bin, "python");
+  symlinkSync(base, python);
+  writeFileSync(path.join(bin, "ccc"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  writeFileSync(path.join(state, "external", "pyvenv.cfg"),
+    `home = ${home}\nversion = 3.13.0\nexecutable = ${base}\n`);
+  writeFileSync(path.join(state, "config.json"), JSON.stringify({ python }));
+  writeFileSync(path.join(state, ".setup.lock"), "");
+  assert.equal(indexState.indexStatus(root, env).status, "missing");
+
+  const marker = path.join(state, "unexpected-interpreter-ran");
+  const unrelated = path.join(state, "unrelated-python");
+  writeFileSync(unrelated, `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o700 });
+  unlinkSync(python);
+  symlinkSync(unrelated, python);
+  assert.equal(indexState.indexStatus(root, env).status, "invalid");
+  assert.equal(existsSync(marker), false);
+});
+
 test("accepts virtualenv metadata and rejects malformed or obsolete versions", () => {
   const { root, state, env } = createWorkspace();
   const venv = path.join(state, "external");
@@ -271,7 +297,7 @@ test("does not execute pre-consent checks with inherited loader or Python startu
   createReadyIndex(root, state);
   writeFileSync(path.join(state, "venv", "bin", "python"), [
     "#!/bin/sh",
-    'for key in LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH DYLD_FRAMEWORK_PATH DYLD_ROOT_PATH PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE PYTHONINSPECT PYTHONWARNINGS PYTHONEXECUTABLE PIP_INDEX_URL; do',
+    'for key in LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH DYLD_FRAMEWORK_PATH DYLD_ROOT_PATH PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE PYTHONINSPECT PYTHONWARNINGS PYTHONEXECUTABLE PIP_INDEX_URL PIP_CONFIG_FILE PIP_EXTRA_INDEX_URL; do',
     '  eval "value=\\${$key-}"',
     '  [ -z "$value" ] || exit 9',
     "done",
@@ -296,6 +322,8 @@ test("does not execute pre-consent checks with inherited loader or Python startu
     PYTHONWARNINGS: "error",
     PYTHONEXECUTABLE: "/untrusted/python",
     PIP_INDEX_URL: "https://example.invalid/simple",
+    PIP_CONFIG_FILE: "/untrusted/pip.conf",
+    PIP_EXTRA_INDEX_URL: "https://example.invalid/extra",
   };
 
   assert.equal(indexState.indexStatus(root, polluted).status, "setup-in-progress");
@@ -385,6 +413,7 @@ test("lock checks never discover Python when the recorded interpreter is absent 
     const status = indexState.indexStatus(root, isolated);
     assert.equal(status.status, "invalid");
     assert.match(status.reason, /no trusted recorded Python/);
+    assert.match(status.reason, /--lock-status/);
   }
   writeFileSync(path.join(state, ".setup.pending"), JSON.stringify({
     version: 1, phase: "active", workspace: root,
@@ -489,20 +518,27 @@ test("setup ignores relative PATH entries outside the workspace and launches the
   assert.equal(existsSync(marker), false);
 });
 
-test("passes the pip index only to consented setup and not the discovery probe", async () => {
+test("passes pip source settings only to consented setup and not the discovery probe", async () => {
   const { root, state, env } = createWorkspace();
   const bin = path.join(state, "bin");
   mkdirSync(bin, { recursive: true });
   writeFileSync(path.join(bin, "python3.13"), [
     "#!/bin/sh",
-    'if [ "$2" = --version ]; then [ -z "${PIP_INDEX_URL+x}" ] || exit 1; echo "Python 3.13.0"; exit 0; fi',
+    'if [ "$2" = --version ]; then',
+    '  [ -z "${PIP_INDEX_URL+x}${PIP_CONFIG_FILE+x}${PIP_EXTRA_INDEX_URL+x}" ] || exit 1',
+    '  echo "Python 3.13.0"; exit 0',
+    "fi",
     'test "$PIP_INDEX_URL" = "https://example.invalid/simple" || exit 2',
+    'test "$PIP_CONFIG_FILE" = "/trusted/pip.conf" || exit 4',
+    'test "$PIP_EXTRA_INDEX_URL" = "https://example.invalid/extra" || exit 5',
     'test -z "${LD_PRELOAD+x}" || exit 3',
     "echo setup-env-ok",
   ].join("\n"), { mode: 0o700 });
   let output = "";
   await indexState.runSetup(root, root, (text) => { output += text; }, {
-    ...env, PATH: bin, PIP_INDEX_URL: "https://example.invalid/simple", LD_PRELOAD: "/untrusted/library",
+    ...env, PATH: bin, PIP_INDEX_URL: "https://example.invalid/simple",
+    PIP_CONFIG_FILE: "/trusted/pip.conf", PIP_EXTRA_INDEX_URL: "https://example.invalid/extra",
+    LD_PRELOAD: "/untrusted/library",
   });
   assert.equal(output.trim(), "setup-env-ok");
 });
